@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Ball Life - 2D Simulation</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a12;
+    color: #e0e0ff;
+    font-family: system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+  h1 { margin: 4px 0 2px; font-size: 1.15rem; font-weight: 600; }
+  .info {
+    font-size: 0.7rem; opacity: 0.8; margin-bottom: 3px;
+    text-align: center; max-width: 940px; line-height: 1.25;
+  }
+  canvas {
+    background: #080810; border-radius: 8px;
+    box-shadow: 0 0 40px rgba(100, 80, 255, 0.15); cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  .controls {
+    margin-top: 4px; display: flex; gap: 7px;
+    flex-wrap: wrap; justify-content: center; font-size: 0.82rem;
+  }
+  button {
+    background: #2a2a4a; color: #ddd; border: 1px solid #4a4a7a;
+    padding: 4px 10px; border-radius: 5px; cursor: pointer; font-size: 0.82rem;
+  }
+  button:hover { background: #3a3a6a; }
+  .stats { margin-top: 3px; font-size: 0.75rem; opacity: 0.8; }
+</style>
+</head>
+<body>
+  <h1>Ball Life</h1>
+  <div class="controls">
+    <button onclick="addBall('female')">+ Female</button>
+    <button onclick="addBall('male')">+ Male</button>
+    <button onclick="zoomIn()">Zoom +</button>
+    <button onclick="zoomOut()">Zoom −</button>
+    <button onclick="resetCam()">Reset View</button>
+    <button onclick="togglePause()">Pause</button>
+    <button onclick="resetSim()">Reset</button>
+  </div>
+  <div class="info">
+    Scroll = Zoom · Drag = Pan · gray line = friends · soft pink = one-way like · strong pink + ♥ = pair
+  </div>
+  <canvas id="c" width="960" height="640"></canvas>
+  <div class="stats" id="stats">Balls: 0 | Pregnant: 0 | Likes: 0 | Zoom: 1.0x</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+// World is larger than the view so zoom/pan feels good
+const WORLD_W = 1400;
+const WORLD_H = 900;
+
+const GESTATION_TIME = 12;
+const MATURE_TIME = 8;
+const ATTRACT_COOLDOWN = 7;
+const ATTRACT_DURATION = 4;
+const MAX_BABIES = 3;
+const MAX_FERTILE_AGE = 70;
+const TALK_RANGE = 110;
+const TALK_COOLDOWN = 5.5; // more frequent talking
+
+let balls = [], particles = [], bubbles = [];
+let paused = false, lastTime = performance.now(), nextId = 1;
+
+// Camera
+let camX = (WORLD_W - W) / 2;
+let camY = (WORLD_H - H) / 2;
+let camZoom = 1.0;
+const MIN_ZOOM = 0.55;
+const MAX_ZOOM = 2.8;
+
+// Dragging
+let isDragging = false;
+let lastMouseX = 0, lastMouseY = 0;
+
+const femaleNames = ["Luna","Iris","Violet","Rose","Lily","Nova","Aria","Mira","Zara","Eden","Skye","Pearl","Daisy","Hazel","Ivy","Faye","Jade","Ruby","Willow","Sable"];
+const maleNames   = ["Orion","Kai","Ash","Leo","Rex","Jett","Cole","Finn","Nate","Blaise","Theo","Cruz","Axel","Rhys","Zane","Omar","Silas","Dax","Knox","Reed"];
+
+function randomLightness() { return Math.pow(Math.random(), 0.85); }
+function femaleColor(l) { return { hue: 300+Math.random()*35, sat: 55+l*30, light: 25+l*50 }; }
+function maleColor(l)   { return { hue: 195+Math.random()*35, sat: 60+l*25, light: 22+l*48 }; }
+
+function pickName(gender, used) {
+  const list = gender === 'female' ? femaleNames : maleNames;
+  let name;
+  do { name = list[Math.floor(Math.random()*list.length)]; }
+  while (used.has(name) && used.size < list.length);
+  used.add(name);
+  return name;
+}
+
+class Ball {
+  constructor(x, y, gender, radius=18, isBaby=false, motherId=null, fatherId=null, inheritedLightness=null, name=null) {
+    this.id = nextId++;
+    this.x = x; this.y = y;
+    this.vx = (Math.random()-0.5)*1.1;
+    this.vy = (Math.random()-0.5)*1.1;
+    this.gender = gender;
+    this.radius = radius;
+    this.isBaby = isBaby;
+    this.age = 0;
+    this.pregnant = false;
+    this.pregnancyTimer = 0;
+    this.babiesInside = [];
+    this.attractTimer = Math.random()*ATTRACT_COOLDOWN;
+    this.attracting = false;
+    this.attractDuration = 0;
+    this.cooldown = 0;
+    this.motherId = motherId;
+    this.fatherId = fatherId;
+    this.talkCooldown = Math.random()*3;
+    this.mood = 0.5 + Math.random()*0.4;
+    this.liked = new Set();
+    this.known = new Set();
+    this.wanderTimer = Math.random()*4;
+    this.wanderAngle = Math.random()*Math.PI*2;
+
+    this.lightness = inheritedLightness !== null
+      ? Math.max(0, Math.min(1, inheritedLightness + (Math.random()-0.5)*0.25))
+      : randomLightness();
+
+    const col = gender === 'female' ? femaleColor(this.lightness) : maleColor(this.lightness);
+    this.hue = col.hue; this.sat = col.sat; this.light = col.light;
+
+    this.height = 0.6 + Math.random()*0.8;
+    this.weight = 0.6 + Math.random()*0.8;
+    this.strength = 0.5 + Math.random()*0.9;
+    this.name = name || (gender === 'female' ? "Luna" : "Kai");
+
+    if (!isBaby) this.radius = 14 + this.height * 8;
+  }
+
+  isCloseRelative(other) {
+    if (!other) return false;
+    if (this.motherId === other.id || this.fatherId === other.id) return true;
+    if (other.motherId === this.id || other.fatherId === this.id) return true;
+    if (this.motherId && this.fatherId &&
+        this.motherId === other.motherId && this.fatherId === other.fatherId) return true;
+    return false;
+  }
+
+  getAttractiveness() { return 0.42 + this.lightness * 0.50; }
+
+  isCompatibleWith(other) {
+    if (Math.abs(this.height - other.height) > 0.70) return false;
+    if (Math.abs(this.weight - other.weight) > 0.75) return false;
+    if (Math.abs(this.strength - other.strength) > 0.80) return false;
+    return true;
+  }
+
+  baseScore(other) {
+    if (this.isCloseRelative(other)) return 0;
+    if (!this.isCompatibleWith(other)) return 0;
+    const colorScore = other.getAttractiveness();
+    const h = 1 - Math.abs(this.height - other.height);
+    const w = 1 - Math.abs(this.weight - other.weight);
+    const s = 1 - Math.abs(this.strength - other.strength);
+    return colorScore * 0.55 + ((h+w+s)/3) * 0.45;
+  }
+
+  mutualLike(other) {
+    return this.liked.has(other.id) && other.liked.has(this.id);
+  }
+
+  setLike(other) {
+    if (!other || this.isCloseRelative(other)) return;
+    for (const id of this.liked) {
+      const current = balls.find(b => b.id === id);
+      if (current && current.liked.has(this.id)) return; // already paired
+    }
+    this.liked.clear();
+    this.liked.add(other.id);
+  }
+
+  colorWord() {
+    if (this.gender === 'female') {
+      if (this.lightness > 0.7) return "light pink";
+      if (this.lightness > 0.4) return "soft purple";
+      return "deep purple";
+    }
+    if (this.lightness > 0.7) return "sky blue";
+    if (this.lightness > 0.4) return "ocean blue";
+    return "dark navy";
+  }
+
+  heightWord() {
+    if (this.height > 1.15) return "tall";
+    if (this.height < 0.85) return "small";
+    return "average height";
+  }
+
+  // Smarter mini conversation system
+  speak(other, intent) {
+    const score = this.baseScore(other);
+    const myAge = Math.floor(this.age);
+    const theirAge = Math.floor(other.age);
+    const name = other.name;
+
+    // Family always has special responses
+    if (this.isCloseRelative(other) && intent !== "greet") {
+      return ["We're family, remember?", "I can't think of you that way.", "You're family to me."][Math.floor(Math.random()*3)];
+    }
+
+    if (intent === "greet") {
+      if (this.known.has(other.id)) {
+        return [`Hey ${name}.`, `Oh, hi ${name}.`, `Nice to see you again.`, `Hey there.`][Math.floor(Math.random()*4)];
+      }
+      return [`Hello.`, `Hi, I'm ${this.name}.`, `Hey... what's your name?`, `Nice to meet you.`][Math.floor(Math.random()*4)];
+    }
+
+    if (intent === "ask_like") {
+      return [`Do you like me, ${name}?`, `I think I like you... do you feel the same?`, `Would you want to be with me?`, `Can I ask... do you like me?`][Math.floor(Math.random()*4)];
+    }
+
+    if (intent === "ask_info") {
+      return [
+        `How old are you?`,
+        `What color would you say you are?`,
+        `You look ${other.heightWord()}. Is that right?`,
+        `Tell me about yourself.`,
+        `What's your name again?`
+      ][Math.floor(Math.random()*5)];
+    }
+
+    if (intent === "share_info") {
+      return [
+        `I'm ${this.name}. I'm ${myAge} years old.`,
+        `People say I'm ${this.colorWord()}.`,
+        `I'm ${this.heightWord()}.`,
+        `I'm a ${this.gender}, just so you know.`,
+        `It's nice talking to you, ${name}.`
+      ][Math.floor(Math.random()*5)];
+    }
+
+    if (intent === "reply_to_like") {
+      if (score > 0.55) {
+        this.setLike(other);
+        return [
+          `Yes... I do like you.`,
+          `I like you too, ${name}.`,
+          `Yeah. I feel the same way.`,
+          `I do. I really do.`
+        ][Math.floor(Math.random()*4)];
+      }
+      if (score > 0.3) {
+        return [
+          `I'm not sure yet.`,
+          `Maybe... I need more time.`,
+          `You're nice, but I'm not certain.`,
+          `Let me think about it.`
+        ][Math.floor(Math.random()*4)];
+      }
+      return [
+        `I'm sorry... I don't feel the same.`,
+        `I don't think so.`,
+        `No, I don't like you that way.`,
+        `I'd rather just be friends.`
+      ][Math.floor(Math.random()*4)];
+    }
+
+    if (intent === "reply_to_info") {
+      return [
+        `Thanks for telling me.`,
+        `Okay, good to know.`,
+        `I'm ${this.name}, by the way.`,
+        `Interesting. I'm ${myAge}.`,
+        `Nice. I'm ${this.colorWord()}.`
+      ][Math.floor(Math.random()*5)];
+    }
+
+    if (intent === "reply_to_greet") {
+      if (score > 0.5) return [`Hey ${name}! Good to see you.`, `Hi! I was hoping we'd talk.`, `Hello again.`][Math.floor(Math.random()*3)];
+      return [`Hi.`, `Hello.`, `Hey.`, `Oh, hi.`][Math.floor(Math.random()*4)];
+    }
+
+    if (intent === "couple") {
+      this.setLike(other);
+      return [
+        `I still like you, ${name}.`,
+        `I'm glad we're together.`,
+        `You mean a lot to me.`,
+        `I only want to be with you.`
+      ][Math.floor(Math.random()*4)];
+    }
+
+    return "Hmm.";
+  }
+
+  tryTalk(dt) {
+    this.talkCooldown -= dt;
+    if (this.talkCooldown > 0 || this.isBaby || this.age < 4) return;
+
+    let nearest = null, nearestDist = TALK_RANGE;
+    for (const other of balls) {
+      if (other === this || other.isBaby) continue;
+      const d = Math.hypot(other.x - this.x, other.y - this.y);
+      if (d < nearestDist) { nearestDist = d; nearest = other; }
+    }
+    if (!nearest) return;
+
+    this.talkCooldown = TALK_COOLDOWN + Math.random()*3.5;
+    nearest.talkCooldown = Math.max(nearest.talkCooldown, TALK_COOLDOWN * 0.45);
+
+    this.known.add(nearest.id);
+    nearest.known.add(this.id);
+
+    const score = this.baseScore(nearest);
+    let line1, line2;
+
+    // === Family ===
+    if (this.isCloseRelative(nearest)) {
+      line1 = this.speak(nearest, "greet");
+      line2 = nearest.speak(this, "reply_to_greet");
+    }
+    // === Already a couple ===
+    else if (this.mutualLike(nearest)) {
+      line1 = this.speak(nearest, "couple");
+      line2 = nearest.speak(this, "couple");
+    }
+    // === Normal conversation flow ===
+    else {
+      const roll = Math.random();
+
+      if (roll < 0.28) {
+        // Greeting exchange
+        line1 = this.speak(nearest, "greet");
+        line2 = nearest.speak(this, "reply_to_greet");
+      }
+      else if (roll < 0.55) {
+        // Asking if they like each other
+        line1 = this.speak(nearest, "ask_like");
+        line2 = nearest.speak(this, "reply_to_like");
+        if (score > 0.52 && Math.random() < 0.7) this.setLike(nearest);
+      }
+      else if (roll < 0.78) {
+        // Asking for information
+        line1 = this.speak(nearest, "ask_info");
+        line2 = nearest.speak(this, "reply_to_info");
+      }
+      else {
+        // Sharing information
+        line1 = this.speak(nearest, "share_info");
+        line2 = nearest.speak(this, "reply_to_info");
+      }
+    }
+
+    bubbles.push({ ball: this, text: line1, life: 3.8, maxLife: 3.8, yOff: -this.radius - 22 });
+    bubbles.push({ ball: nearest, text: line2, life: 3.8, maxLife: 3.8, yOff: -nearest.radius - 22, delay: 0.9 });
+  }
+
+  update(dt) {
+    this.age += dt;
+
+    // Stronger random wandering
+    this.wanderTimer -= dt;
+    if (this.wanderTimer <= 0) {
+      this.wanderTimer = 2.5 + Math.random()*4;
+      this.wanderAngle = Math.random()*Math.PI*2;
+    }
+    // Apply gentle wander force
+    this.vx += Math.cos(this.wanderAngle) * 8 * dt;
+    this.vy += Math.sin(this.wanderAngle) * 8 * dt;
+
+    if (this.isBaby) {
+      const p = Math.min(1, this.age / MATURE_TIME);
+      this.radius = 7 + p * (7 + this.height * 8);
+      if (p >= 1) { this.isBaby = false; this.radius = 14 + this.height * 8; }
+    }
+
+    this.tryTalk(dt);
+
+    // Female attraction
+    if (this.gender === 'female' && !this.pregnant && !this.isBaby && this.age < MAX_FERTILE_AGE) {
+      if (this.attracting) {
+        this.attractDuration += dt;
+        if (Math.random() < 0.35 + this.getAttractiveness()*0.25) {
+          for (let i=0; i<2; i++) {
+            const a = Math.random()*Math.PI*2, sp = 0.7+Math.random()*1.3;
+            particles.push({ x:this.x, y:this.y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp,
+              life:1.1+Math.random()*0.9, maxLife:2, hue:45+Math.random()*40, size:2+Math.random()*2.2 });
+          }
+        }
+        if (this.attractDuration > ATTRACT_DURATION) { this.attracting = false; this.attractTimer = 0; }
+      } else {
+        this.attractTimer += dt;
+        const cd = ATTRACT_COOLDOWN * (1.3 - this.getAttractiveness()*0.45);
+        if (this.attractTimer > cd) { this.attracting = true; this.attractDuration = 0; }
+      }
+    }
+
+    // Pregnancy
+    if (this.pregnant) {
+      this.pregnancyTimer += dt;
+      for (const b of this.babiesInside) b.progress = Math.min(1, this.pregnancyTimer / GESTATION_TIME);
+      if (this.pregnancyTimer >= GESTATION_TIME) {
+        const used = new Set(balls.map(b => b.name));
+        for (const b of this.babiesInside) {
+          const ang = Math.random()*Math.PI*2, dist = this.radius + 9;
+          const g = Math.random() < 0.5 ? 'female' : 'male';
+          const parentLight = (this.lightness + (b.fatherLightness||0.5)) / 2;
+          balls.push(new Ball(
+            this.x + Math.cos(ang)*dist, this.y + Math.sin(ang)*dist,
+            g, 8, true, this.id, b.fatherId, parentLight, pickName(g, used)
+          ));
+        }
+        this.babiesInside = [];
+        this.pregnant = false;
+        this.pregnancyTimer = 0;
+        this.cooldown = 5;
+      }
+    }
+    if (this.cooldown > 0) this.cooldown -= dt;
+
+    // Males pursue only if they already like her
+    if (this.gender === 'male' && !this.isBaby && this.age < MAX_FERTILE_AGE) {
+      let best = null, bestScore = 0;
+      for (const other of balls) {
+        if (other.gender !== 'female' || !other.attracting || other.pregnant || other.age >= MAX_FERTILE_AGE) continue;
+        if (this.isCloseRelative(other)) continue;
+        if (!this.liked.has(other.id)) continue;
+        const score = this.baseScore(other);
+        if (score > bestScore) {
+          const d = Math.hypot(other.x-this.x, other.y-this.y);
+          if (d < 340) { bestScore = score; best = other; }
+        }
+      }
+      if (best && bestScore > 0.12) {
+        const dx = best.x-this.x, dy = best.y-this.y, d = Math.hypot(dx,dy)||1;
+        const force = (32 + bestScore*50) / (d + 35);
+        this.vx += (dx/d)*force*dt;
+        this.vy += (dy/d)*force*dt;
+      }
+    }
+
+    // Mating requires mutual like
+    if (this.gender === 'female' && this.attracting && !this.pregnant &&
+        this.cooldown <= 0 && !this.isBaby && this.age < MAX_FERTILE_AGE) {
+      for (const other of balls) {
+        if (other.gender !== 'male' || other.isBaby || other.age >= MAX_FERTILE_AGE) continue;
+        if (this.isCloseRelative(other)) continue;
+        if (!this.mutualLike(other)) continue;
+
+        const d = Math.hypot(other.x-this.x, other.y-this.y);
+        if (d < this.radius + other.radius + 6) {
+          const score = this.baseScore(other);
+          if (score > 0.15 && Math.random() < 0.6 + score*0.4) {
+            this.pregnant = true;
+            this.attracting = false;
+            this.pregnancyTimer = 0;
+            const count = 1 + Math.floor(Math.random()*MAX_BABIES);
+            this.babiesInside = [];
+            for (let i=0; i<count; i++) {
+              this.babiesInside.push({ progress:0, fatherId: other.id, fatherLightness: other.lightness });
+            }
+            bubbles.push({ ball: this, text: "Yes... let's.", life: 2.8, maxLife: 2.8, yOff: -this.radius-22 });
+            bubbles.push({ ball: other, text: "Okay.", life: 2.8, maxLife: 2.8, yOff: -other.radius-22, delay: 0.4 });
+            other.vx *= -0.35; other.vy *= -0.35;
+            break;
+          }
+        }
+      }
+    }
+
+    // Physics + world bounds
+    this.vx *= 0.978; this.vy *= 0.978;
+    this.x += this.vx; this.y += this.vy;
+
+    if (this.x < this.radius) { this.x = this.radius; this.vx *= -0.6; }
+    if (this.x > WORLD_W - this.radius) { this.x = WORLD_W - this.radius; this.vx *= -0.6; }
+    if (this.y < this.radius) { this.y = this.radius; this.vy *= -0.6; }
+    if (this.y > WORLD_H - this.radius) { this.y = WORLD_H - this.radius; this.vy *= -0.6; }
+  }
+
+  draw() {
+    const glowA = 0.18 + this.getAttractiveness()*0.25;
+    const g = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, this.radius*1.9);
+    g.addColorStop(0, `hsla(${this.hue},${this.sat}%,${this.light}%,${glowA})`);
+    g.addColorStop(1, `hsla(${this.hue},${this.sat}%,${this.light}%,0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius*1.9, 0, Math.PI*2); ctx.fill();
+
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2);
+    const bg = ctx.createRadialGradient(this.x-this.radius*0.3, this.y-this.radius*0.3, 0, this.x, this.y, this.radius);
+    bg.addColorStop(0, `hsl(${this.hue},${this.sat}%,${Math.min(85,this.light+18)}%)`);
+    bg.addColorStop(1, `hsl(${this.hue},${this.sat}%,${this.light}%)`);
+    ctx.fillStyle = bg; ctx.fill();
+    ctx.strokeStyle = `hsla(${this.hue},${this.sat}%,${Math.min(90,this.light+25)}%,0.65)`;
+    ctx.lineWidth = 1.5; ctx.stroke();
+
+    if (!this.isBaby) {
+      ctx.font = "11px system-ui";
+      ctx.fillStyle = "rgba(220,220,255,0.78)";
+      ctx.textAlign = "center";
+      ctx.fillText(this.name, this.x, this.y - this.radius - 7);
+    }
+
+    if (this.liked.size > 0 && !this.isBaby) {
+      ctx.fillStyle = "rgba(255,120,160,0.75)";
+      ctx.font = "10px system-ui";
+      ctx.fillText("♥", this.x + this.radius*0.7, this.y - this.radius*0.55);
+    }
+
+    if (this.pregnant && this.babiesInside.length) {
+      const n = this.babiesInside.length;
+      for (let i=0; i<n; i++) {
+        const ang = (i/n)*Math.PI*2 + this.age*0.8;
+        const dist = this.radius * 0.35 * this.babiesInside[i].progress;
+        const bx = this.x + Math.cos(ang)*dist, by = this.y + Math.sin(ang)*dist;
+        const br = 3 + this.babiesInside[i].progress*5;
+        ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI*2);
+        ctx.fillStyle = `hsla(${this.hue+20},70%,78%,0.85)`; ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius+4, -Math.PI/2, -Math.PI/2 + (this.pregnancyTimer/GESTATION_TIME)*Math.PI*2);
+      ctx.strokeStyle = "rgba(255,220,120,0.7)"; ctx.lineWidth = 2.5; ctx.stroke();
+    }
+
+    if (this.attracting) {
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius+6+Math.sin(this.age*6)*2, 0, Math.PI*2);
+      ctx.strokeStyle = `hsla(50,90%,60%,${0.35+this.getAttractiveness()*0.4})`;
+      ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
+}
+
+function addBall(gender) {
+  const used = new Set(balls.map(b => b.name));
+  const name = pickName(gender, used);
+  balls.push(new Ball(
+    100 + Math.random()*(WORLD_W-200),
+    100 + Math.random()*(WORLD_H-200),
+    gender, 18, false, null, null, null, name
+  ));
+}
+
+function resetSim() {
+  balls = []; particles = []; bubbles = []; nextId = 1;
+  const used = new Set();
+  for (let i=0; i<5; i++) {
+    const g = 'female';
+    balls.push(new Ball(120+Math.random()*500, 120+Math.random()*600, g, 18, false, null, null, null, pickName(g, used)));
+  }
+  for (let i=0; i<5; i++) {
+    const g = 'male';
+    balls.push(new Ball(700+Math.random()*500, 120+Math.random()*600, g, 18, false, null, null, null, pickName(g, used)));
+  }
+}
+
+function togglePause() { paused = !paused; if (!paused) lastTime = performance.now(); }
+
+function zoomIn()  { camZoom = Math.min(MAX_ZOOM, camZoom * 1.2); }
+function zoomOut() { camZoom = Math.max(MIN_ZOOM, camZoom / 1.2); }
+function resetCam() {
+  camZoom = 1.0;
+  camX = (WORLD_W - W) / 2;
+  camY = (WORLD_H - H) / 2;
+}
+
+// Mouse wheel zoom
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+
+  // Zoom toward mouse
+  const worldX = camX + mx / camZoom;
+  const worldY = camY + my / camZoom;
+
+  if (e.deltaY < 0) camZoom = Math.min(MAX_ZOOM, camZoom * 1.12);
+  else camZoom = Math.max(MIN_ZOOM, camZoom / 1.12);
+
+  camX = worldX - mx / camZoom;
+  camY = worldY - my / camZoom;
+}, { passive: false });
+
+// Drag to pan
+canvas.addEventListener('mousedown', e => {
+  isDragging = true;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+});
+window.addEventListener('mouseup', () => { isDragging = false; });
+window.addEventListener('mousemove', e => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastMouseX;
+  const dy = e.clientY - lastMouseY;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+  camX -= dx / camZoom;
+  camY -= dy / camZoom;
+});
+
+// Click to add ball (only if not dragging much)
+let clickStartX = 0, clickStartY = 0;
+canvas.addEventListener('mousedown', e => { clickStartX = e.clientX; clickStartY = e.clientY; });
+canvas.addEventListener('mouseup', e => {
+  const dist = Math.hypot(e.clientX - clickStartX, e.clientY - clickStartY);
+  if (dist > 6) return; // was a drag
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+  const worldX = camX + mx / camZoom;
+  const worldY = camY + my / camZoom;
+  const g = Math.random() < 0.5 ? 'female' : 'male';
+  const used = new Set(balls.map(b => b.name));
+  balls.push(new Ball(worldX, worldY, g, 18, false, null, null, null, pickName(g, used)));
+});
+
+function update(dt) {
+  for (const b of balls) b.update(dt);
+
+  for (let i=particles.length-1; i>=0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.97; p.vy *= 0.97; p.life -= dt;
+    if (p.life <= 0) particles.splice(i,1);
+  }
+
+  for (let i=bubbles.length-1; i>=0; i--) {
+    const b = bubbles[i];
+    if (b.delay) { b.delay -= dt; if (b.delay > 0) continue; delete b.delay; }
+    b.life -= dt;
+    if (b.life <= 0) bubbles.splice(i,1);
+  }
+
+  // Soft separation
+  for (let i=0; i<balls.length; i++) {
+    for (let j=i+1; j<balls.length; j++) {
+      const a = balls[i], b = balls[j];
+      const dx = b.x-a.x, dy = b.y-a.y, dist = Math.hypot(dx,dy);
+      const minD = a.radius + b.radius + 2;
+      if (dist < minD && dist > 0) {
+        const o = (minD-dist)*0.04, nx = dx/dist, ny = dy/dist;
+        a.x -= nx*o; a.y -= ny*o; b.x += nx*o; b.y += ny*o;
+      }
+    }
+  }
+}
+
+function drawBubble(bub) {
+  if (bub.delay) return;
+  const alpha = Math.min(1, bub.life/0.55);
+  ctx.font = "12px system-ui";
+  const m = ctx.measureText(bub.text);
+  const pad = 8, w = m.width+pad*2, h = 22;
+  const x = bub.ball.x - w/2, y = bub.ball.y + bub.yOff - h;
+  ctx.fillStyle = `rgba(20,20,40,${0.88*alpha})`;
+  ctx.strokeStyle = `rgba(180,180,255,${0.45*alpha})`;
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 6); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = `rgba(230,230,255,${alpha})`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(bub.text, bub.ball.x, y + h/2);
+}
+
+function draw() {
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle = '#080810';
+  ctx.fillRect(0,0,W,H);
+
+  // Apply camera
+  ctx.setTransform(camZoom, 0, 0, camZoom, -camX*camZoom, -camY*camZoom);
+
+  // Subtle world grid
+  ctx.strokeStyle = 'rgba(40,40,70,0.22)';
+  ctx.lineWidth = 1 / camZoom;
+  for (let x=0; x<WORLD_W; x+=50) {
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,WORLD_H); ctx.stroke();
+  }
+  for (let y=0; y<WORLD_H; y+=50) {
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(WORLD_W,y); ctx.stroke();
+  }
+
+  // Particles
+  for (const p of particles) {
+    const a = Math.max(0, p.life/p.maxLife);
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size*a, 0, Math.PI*2);
+    ctx.fillStyle = `hsla(${p.hue},90%,65%,${a*0.8})`; ctx.fill();
+  }
+
+  // Relationship lines
+  const drawn = new Set();
+  for (const a of balls) {
+    if (a.isBaby) continue;
+    for (const b of balls) {
+      if (b.isBaby || a.id >= b.id) continue;
+      const key = a.id + "-" + b.id;
+      if (drawn.has(key)) continue;
+
+      const aLikesB = a.liked.has(b.id);
+      const bLikesA = b.liked.has(a.id);
+      const knowEachOther = a.known.has(b.id) || b.known.has(a.id);
+      if (!knowEachOther && !aLikesB && !bLikesA) continue;
+      drawn.add(key);
+
+      const dist = Math.hypot(b.x-a.x, b.y-a.y);
+      if (dist > 520) continue; // longer relationship lines so you can remember connections
+
+      const mx = (a.x+b.x)/2, my = (a.y+b.y)/2;
+
+      if (aLikesB && bLikesA) {
+        ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
+        ctx.strokeStyle = "rgba(255,110,160,0.65)"; ctx.lineWidth = 2.5 / camZoom; ctx.stroke();
+        ctx.fillStyle = "rgba(255,130,170,0.95)";
+        ctx.font = `${15/camZoom}px system-ui`;
+        ctx.textAlign = "center";
+        ctx.fillText("♥", mx, my-4);
+      } else if (aLikesB || bLikesA) {
+        ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
+        ctx.strokeStyle = "rgba(255,150,180,0.45)"; ctx.lineWidth = 1.7 / camZoom; ctx.stroke();
+      } else {
+        ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
+        ctx.strokeStyle = "rgba(140,160,200,0.35)"; ctx.lineWidth = 1.3 / camZoom; ctx.stroke();
+      }
+    }
+  }
+
+  for (const b of balls) b.draw();
+  for (const bub of bubbles) drawBubble(bub);
+
+  // Reset transform for UI
+  ctx.setTransform(1,0,0,1,0,0);
+}
+
+function loop(now) {
+  const dt = Math.min(0.05, (now-lastTime)/1000);
+  lastTime = now;
+  if (!paused) update(dt);
+  draw();
+
+  const pregnant = balls.filter(b => b.pregnant).length;
+  let totalLikes = 0;
+  for (const b of balls) totalLikes += b.liked.size;
+  document.getElementById('stats').textContent =
+    `Balls: ${balls.length}  |  Pregnant: ${pregnant}  |  Likes: ${totalLikes}  |  Zoom: ${camZoom.toFixed(1)}x  |  ${paused ? 'PAUSED' : 'Running'}`;
+  requestAnimationFrame(loop);
+}
+
+resetSim();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
